@@ -14,6 +14,8 @@ DeepSeek Harness 处于 _开发者预览_ 阶段，正在快速迭代。**未来
 
 运行本项目前，请阅读[安全说明](SAFETY.zh.md)。
 
+Auto 权限预设会用当前会话模型审查每个原生工具调用。传输层失败（连接超时、DNS、socket 断开）会退避重试，然后询问你是否允许该调用，而不是直接跳过工具执行。详见 [Auto review](packages/experimental/auto-review/docs/DETAIL.zh.md)。
+
 <a id="run"></a>
 
 ## 运行

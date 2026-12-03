@@ -14,6 +14,8 @@ DeepSeek Harness is in _developer preview_ and iterating rapidly. **THERE WILL B
 
 Review the [safety notice](SAFETY.md) before running the project.
 
+The Auto permission preset reviews every native tool call through the session model. Transport failures (connection timeout, DNS, dropped socket) retry with backoff and then ask you to allow or deny the call, instead of skipping the tool body. See [Auto review](packages/experimental/auto-review/docs/DETAIL.md).
+
 ## Run
 
 ### Run from `npm`
