@@ -724,12 +724,80 @@ function askUser(exec: ToolExecution, reason?: string): PreToolDecision {
 
 /** Materialize a reviewer failure as its own error rather than a denial. */
 function failed(exec: ToolExecution, error: unknown): PreToolDecision {
-  const message = error instanceof Error ? error.message : String(error)
-  return {
-    kind: 'deny',
-    reason: `Auto review of tool "${exec.name}" failed; its body was not executed: ${message}`,
-    info: { name: AUTO_REVIEW_FAILED_ERROR_NAME, code: AUTO_REVIEW_FAILED_CODE },
-  }
+	const message = error instanceof Error ? error.message : String(error)
+	return {
+		kind: 'deny',
+		reason: `Auto review of tool "${exec.name}" failed; its body was not executed: ${message}`,
+		info: { name: AUTO_REVIEW_FAILED_ERROR_NAME, code: AUTO_REVIEW_FAILED_CODE },
+	}
+}
+
+const TRANSPORT_CODES = new Set(['ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'])
+
+/**
+ * Whether this reviewer failure means the reviewer was unreachable (transport /
+ * DNS / connect timeout) rather than that the review completed as a denial.
+ * A dead reviewer route must not silently skip the tool body.
+ */
+export function isTransportError(error: unknown): boolean {
+	if (error === undefined || error === null) return false
+	if (error instanceof AggregateError) return true
+	const message = error instanceof Error ? error.message : String(error)
+	const code = error instanceof Error ? (error as { code?: string }).code : undefined
+	if (code === 'TRANSPORT' || code === 'TIMEOUT') return true
+	if (typeof code === 'string' && TRANSPORT_CODES.has(code)) return true
+	if (error instanceof Error && TRANSPORT_CODES.has(error.name)) return true
+	return /TRANSPORT: Connection error|AggregateError \(ETIMEDOUT\)|\bETIMEDOUT\b|\bECONNREFUSED\b|\bECONNRESET\b|\bENOTFOUND\b|\bEAI_AGAIN\b|fetch failed/i.test(message)
+}
+
+async function delay(ms: number, signal: AbortSignal): Promise<void> {
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(resolve, ms)
+		signal.addEventListener('abort', () => {
+			clearTimeout(timer)
+			reject(new Error('auto-review: aborted during transport retry'))
+		}, { once: true })
+	})
+}
+
+/**
+ * Run one reviewer attempt, retrying only transport-level failures.
+ * Returns `{ ok: true, decision }`, `{ ok: false, error }` for non-transport
+ * failures, or `{ unreachable: true, error }` after the retry budget is spent.
+ */
+async function classifyRiskWithTransportRetry(
+	ctx: Context,
+	agent: Agent,
+	exec: ToolExecution,
+	signal: AbortSignal,
+	shown: ShownSchemas,
+): Promise<
+	| { ok: true; decision: AutoReviewDecision }
+	| { ok: false; error: unknown }
+	| { unreachable: true; error: unknown }
+> {
+	let last: unknown
+	for (let attempt = 0; attempt < 3; attempt++) {
+		if (signal.aborted) throw new Error('auto-review: aborted')
+		try {
+			const decision = await classifyRisk(ctx, agent, exec, signal, shown)
+			return { ok: true, decision }
+		} catch (error) {
+			if (isAborted(signal)) throw new Error('auto-review: aborted')
+			if (!isTransportError(error)) throw error
+			last = error
+			if (attempt < 2) await delay(1000 * (attempt + 1), signal)
+		}
+	}
+	return { unreachable: true, error: last }
+}
+
+/** Ask the user to decide one call the reviewer could not reach. */
+function askUnreachable(exec: ToolExecution): PreToolDecision {
+	return {
+		kind: 'ask',
+		reason: `Auto-review reviewer is unreachable. Approve to run "${exec.name}" anyway, or deny.`,
+	}
 }
 
 /** Install the Auto preset and its review gate; preserve Session selection on application shutdown. */
@@ -763,13 +831,11 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
-          decision => ({ ok: true as const, decision }),
-          (error: unknown) => ({ ok: false as const, error }),
-        )
-        if (isAborted(lifecycle.signal)) return { kind: 'cancel' }
-        if (!review.ok) return failed(exec, review.error)
-        const { decision } = review
+			const review = await classifyRiskWithTransportRetry(ctx, agent, exec, signal, shown)
+			if (isAborted(lifecycle.signal)) return { kind: 'cancel' }
+			if ('unreachable' in review) return askUnreachable(exec)
+			if (!review.ok) return failed(exec, review.error)
+			const { decision } = review
         // The permission owner pins an approval policy into every published Session.
         if (decision.decision === 'deny' && ctx.approval.overrideOf(agent.session) === 'never') {
           return denied(exec, decision.reason)
